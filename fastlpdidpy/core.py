@@ -102,12 +102,13 @@ def _at(f, col, offset):
     return source.reindex(key).to_numpy(dtype=float)
 
 
-def _regress(f, horizons, weighting, nx, lag):
-    z = np.mean(np.column_stack([_at(f, "_y", h) for h in horizons]), axis=1) - _at(f, "_y", -1)
-    d = f._d.to_numpy() - _at(f, "_d", -1)
+def _regress(f, horizons, weighting, nx, lag, native=True, prepared=None):
+    at = _at if prepared is None else prepared.at
+    z = np.mean(np.column_stack([at(f, "_y", h) for h in horizons]), axis=1) - at(f, "_y", -1)
+    d = f._d.to_numpy() - at(f, "_d", -1)
     end = max(0, max(horizons))
-    clean = (d == 1) | (_at(f, "_d", end) == 0)
-    x = np.column_stack([_at(f, f"_x{j}", -lag) for j in range(nx)]) if nx else np.empty((len(f), 0))
+    clean = (d == 1) | (at(f, "_d", end) == 0)
+    x = np.column_stack([at(f, f"_x{j}", -lag) for j in range(nx)]) if nx else np.empty((len(f), 0))
     keep = clean & np.isfinite(d) & np.isfinite(z) & np.isfinite(x).all(axis=1)
     s = pd.DataFrame({"t": f._time, "d": d})
     n = s.loc[keep].groupby("t").d.transform("size")
@@ -137,7 +138,7 @@ def _regress(f, horizons, weighting, nx, lag):
         resid = z - X @ beta
         estimate = np.mean(resid[d == 1])
         m = X[d == 1].mean(axis=0)
-        score = (d * (resid - estimate) - (1-d) * resid * (X @ bread @ m) * sum(d)) / sum(d)
+        score = ((d * (resid - estimate) - (1-d) * resid * (X @ bread @ m) * sum(d)) / sum(d)) if native else None
         correction = 1.0
         convention = "RA unconditional cluster sandwich CR0"
         rank = X.shape[1]
@@ -154,11 +155,11 @@ def _regress(f, horizons, weighting, nx, lag):
         bread = np.linalg.inv(X.T @ (w[:, None] * X))
         beta = bread @ X.T @ (w * z)
         estimate = beta[0]
-        score = (X @ bread[:, 0]) * w * (z - X @ beta)
+        score = (X @ bread[:, 0]) * w * (z - X @ beta) if native else None
         correction = G / (G-1) * (len(d)-1) / (len(d)-rank) if G > 1 and len(d) > rank else np.nan
         convention = "cluster CR1: G/(G-1)*(N-1)/(N-K), time FE counted"
-    scores = np.bincount(c, weights=score, minlength=G)
-    se = np.sqrt(correction * np.dot(scores, scores)) if G > 1 else np.nan
+    scores = np.bincount(c, weights=score, minlength=G) if native else None
+    se = np.sqrt(correction * np.dot(scores, scores)) if native and G > 1 else np.nan
     p = None if not np.isfinite(se) or se == 0 else (erfc(abs(estimate/se)/sqrt(2)) if nx and weighting == "reweighted" else _tpvalue(estimate/se,G-1))
     return dict(estimate=float(estimate), native_se=float(se), native_df=(None if nx and weighting == "reweighted" else G-1),
                 native_p=p, native_p_status="normal for RA, Student t(G-1) otherwise",
@@ -172,28 +173,8 @@ def _regress(f, horizons, weighting, nx, lag):
 def fit(data, y, time, unit=None, gvar=None, treatment=None, cluster=None,
         covariates=None, event_window=None, data_mode="auto", **options):
     """Fit pooled and horizon LP-DiD. See README for exact supported options."""
-    if data_mode not in ("auto", "panel", "rcs"):
-        raise ValueError("data_mode must be auto, panel, or rcs")
-    if data_mode == "rcs":
-        raise NotImplementedError("UNSUPPORTED: repeated cross sections lack unit outcome differences")
-    allowed = {"weighting", "covariate_lag", "inference", "assignments", "reps", "seed", "null"}
-    if set(options) - allowed:
-        raise NotImplementedError(f"unsupported options: {sorted(set(options)-allowed)}")
-    if event_window is None or len(event_window) != 2:
-        raise ValueError("explicit event_window=(start,end) required; no default horizon")
-    lo, hi = event_window
-    if not all(np.isfinite(v) and int(v) == v for v in [lo, hi]) or lo > hi or hi < 0:
-        raise ValueError("integer event window must be ordered and include a nonnegative horizon")
-    lo, hi = int(lo), int(hi)
-    weighting = options.get("weighting", "reweighted")
-    if weighting not in ("reweighted", "variance"):
-        raise ValueError("weighting must be reweighted or variance")
-    covariates = [covariates] if isinstance(covariates, str) else list(covariates or [])
-    lag = options.get("covariate_lag", 1)
-    if lag not in (0, 1):
-        raise ValueError("covariate_lag must be 1 (default) or 0 (explicit pretransformed covariates)")
-    f = _prepare(data, y, time, unit, gvar, treatment, cluster, covariates)
-    post = list(range(max(0, lo), hi+1))
+    f, post, lo, hi, weighting, covariates, lag = _setup(
+        data, y, time, unit, gvar, treatment, cluster, covariates, event_window, data_mode, options)
     point = lambda ff: _regress(ff, post, weighting, len(covariates), lag)
     out = point(f)
     out.update(status="PASS", estimator="lpdid", data_mode="panel", weighting=weighting,
@@ -312,3 +293,29 @@ def fit(data, y, time, unit=None, gvar=None, treatment=None, cluster=None,
         out["assignments"] = np.where(np.isfinite(assignments), assignments, 0).tolist()
         out["assignment_clusters"] = clusters
     return out
+
+
+def _setup(data, y, time, unit, gvar, treatment, cluster, covariates, event_window, data_mode, options):
+    if data_mode not in ("auto", "panel", "rcs"):
+        raise ValueError("data_mode must be auto, panel, or rcs")
+    if data_mode == "rcs":
+        raise NotImplementedError("UNSUPPORTED: repeated cross sections lack unit outcome differences")
+    allowed = {"weighting", "covariate_lag", "inference", "assignments", "reps", "seed", "null"}
+    if set(options) - allowed:
+        raise NotImplementedError(f"unsupported options: {sorted(set(options)-allowed)}")
+    if event_window is None or len(event_window) != 2:
+        raise ValueError("explicit event_window=(start,end) required; no default horizon")
+    lo, hi = event_window
+    if not all(np.isfinite(v) and int(v) == v for v in [lo, hi]) or lo > hi or hi < 0:
+        raise ValueError("integer event window must be ordered and include a nonnegative horizon")
+    lo, hi = int(lo), int(hi)
+    weighting = options.get("weighting", "reweighted")
+    if weighting not in ("reweighted", "variance"):
+        raise ValueError("weighting must be reweighted or variance")
+    covariates = [covariates] if isinstance(covariates, str) else list(covariates or [])
+    lag = options.get("covariate_lag", 1)
+    if lag not in (0, 1):
+        raise ValueError("covariate_lag must be 1 (default) or 0 (explicit pretransformed covariates)")
+    f = _prepare(data, y, time, unit, gvar, treatment, cluster, covariates)
+    post = list(range(max(0, lo), hi+1))
+    return f, post, lo, hi, weighting, covariates, lag

@@ -1,5 +1,10 @@
 # Release candidate, 20 November 2026
 
+## Unreleased: prepared estimation and RI jobs
+
+Added an internal prepared scalar API that caches actual panel leads/lags and skips unrequested horizon regressions and native scores. Public fit outputs are unchanged.
+
+
 - Integrated the preserved local estimator/deletion corrections with the current remote base.
 - Added an executable school-policy guide with actual output and interpretation; retained historical developer notes separately.
 - Reconciled license metadata, packaged example data, and added install/example checks.
